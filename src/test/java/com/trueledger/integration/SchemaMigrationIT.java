@@ -33,7 +33,7 @@ class SchemaMigrationIT extends AbstractIntegrationTest {
 
         assertThat(applied)
                 .extracting(m -> m.getVersion().getVersion())
-                .containsExactly("1", "2", "3", "4");
+                .containsExactly("1", "2", "3", "4", "5");
         assertThat(Arrays.stream(applied).map(MigrationInfo::getState))
                 .allMatch(s -> s == MigrationState.SUCCESS);
     }
@@ -66,6 +66,19 @@ class SchemaMigrationIT extends AbstractIntegrationTest {
                 .rootCause()
                 .isInstanceOf(PSQLException.class)
                 .hasMessageContaining("permission denied")
+                .satisfies(e -> assertThat(((PSQLException) e).getSQLState()).isEqualTo("42501"));
+    }
+
+    @Test
+    void appRoleCanDrawAccountNumbersButCannotResetTheSequence() {
+        Long first = jdbc.queryForObject("SELECT nextval('account_number_seq')", Long.class);
+        Long second = jdbc.queryForObject("SELECT nextval('account_number_seq')", Long.class);
+        assertThat(second).isGreaterThan(first);
+
+        // setval would let the app rewind the sequence and re-issue used account numbers.
+        assertThatThrownBy(() -> jdbc.queryForObject("SELECT setval('account_number_seq', 1)", Long.class))
+                .rootCause()
+                .isInstanceOf(PSQLException.class)
                 .satisfies(e -> assertThat(((PSQLException) e).getSQLState()).isEqualTo("42501"));
     }
 }

@@ -1,0 +1,71 @@
+package com.trueledger.integration;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+
+import java.util.Arrays;
+import java.util.Map;
+
+import org.flywaydb.core.Flyway;
+import org.flywaydb.core.api.MigrationInfo;
+import org.flywaydb.core.api.MigrationState;
+import org.junit.jupiter.api.Test;
+import org.postgresql.util.PSQLException;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.jdbc.core.JdbcTemplate;
+
+/**
+ * Proves the application context starts against a fresh PostgreSQL 18:
+ * all Flyway migrations apply (as the owner role), Hibernate's {@code ddl-auto: validate}
+ * passes, and the seed data and role separation are in place.
+ */
+class SchemaMigrationIT extends AbstractIntegrationTest {
+
+    @Autowired
+    Flyway flyway;
+
+    @Autowired
+    JdbcTemplate jdbc; // connected as trueledger_app
+
+    @Test
+    void allMigrationsAreApplied() {
+        MigrationInfo[] applied = flyway.info().applied();
+
+        assertThat(applied)
+                .extracting(m -> m.getVersion().getVersion())
+                .containsExactly("1", "2", "3", "4");
+        assertThat(Arrays.stream(applied).map(MigrationInfo::getState))
+                .allMatch(s -> s == MigrationState.SUCCESS);
+    }
+
+    @Test
+    void appConnectsAsLeastPrivilegedRole() {
+        assertThat(jdbc.queryForObject("SELECT current_user", String.class)).isEqualTo(APP_USER);
+    }
+
+    @Test
+    void systemCashAccountIsSeeded() {
+        Map<String, Object> row = jdbc.queryForMap(
+                "SELECT type, currency, owner_user_id, overdraft_allowed, balance "
+                        + "FROM accounts WHERE account_number = 'SYSTEM_CASH'");
+
+        assertThat(row)
+                .containsEntry("type", "ASSET")
+                .containsEntry("currency", "INR")
+                .containsEntry("owner_user_id", null)
+                .containsEntry("overdraft_allowed", false)
+                .containsEntry("balance", 0L);
+    }
+
+    @Test
+    void appRoleCannotReadFlywayHistory() {
+        // The app has no business touching migration metadata.
+        // Spring translates SQLSTATE 42501 into BadSqlGrammarException ("bad SQL grammar"),
+        // which is misleading, so assert on the PostgreSQL root cause instead.
+        assertThatThrownBy(() -> jdbc.queryForObject("SELECT count(*) FROM flyway_schema_history", Long.class))
+                .rootCause()
+                .isInstanceOf(PSQLException.class)
+                .hasMessageContaining("permission denied")
+                .satisfies(e -> assertThat(((PSQLException) e).getSQLState()).isEqualTo("42501"));
+    }
+}

@@ -1,0 +1,27 @@
+spring:
+  application:
+    name: trueledger
+
+  # The application connects as the least-privileged role (trueledger_app).
+  # It can SELECT/INSERT ledger rows but can never UPDATE/DELETE them.
+  # Passwords have no defaults on purpose, so there is never a weak fallback secret.
+  # Note (verified): if the env var is unset, Spring keeps the literal text "${...}" as the
+  # password, so startup fails with "password authentication failed" rather than a
+  # "missing variable" message. Safe, but a confusing error. See docs/PROGRESS.md.
+  datasource:
+    url: ${TRUELEDGER_DB_URL:jdbc:postgresql://localhost:5432/trueledger}
+    username: ${TRUELEDGER_DB_APP_USER:trueledger_app}
+    password: ${TRUELEDGER_DB_APP_PASSWORD}
+
+  # Flyway connects as the schema owner (trueledger_owner), which may run DDL.
+  # Same URL as the datasource; only the credentials differ.
+  flyway:
+    user: ${TRUELEDGER_DB_OWNER_USER:trueledger_owner}
+    password: ${TRUELEDGER_DB_OWNER_PASSWORD}
+
+  jpa:
+    # Flyway owns the schema; Hibernate only checks that entities match it.
+    hibernate:
+      ddl-auto: validate
+    # No lazy loading during view rendering: DB access stays inside service transactions.
+    open-in-view: false

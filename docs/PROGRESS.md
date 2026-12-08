@@ -11,10 +11,10 @@
 | 7 | Idempotency | ✅ Done |
 | 8 | Immutability + reversals | ✅ Done |
 | 9 | Reconciliation engine + scheduler | ✅ Done |
-| 10 | Authentication & authorization | ✅ Done (awaiting approval) |
-| 11 | Test hardening + coverage | ⏳ Next |
-| 12 | Docker, Compose, CI | ⬜ |
-| 13 | Docs, diagrams, ADRs | ⬜ |
+| 10 | Authentication & authorization | ✅ Done |
+| 11 | Test hardening + coverage | ✅ Done (awaiting approval) |
+| 12 | Docker, Compose, CI | ✅ Done (awaiting approval; CI not yet run on GitHub) |
+| 13 | Docs, diagrams, ADRs | ✅ Done (awaiting approval) |
 
 ---
 
@@ -516,3 +516,127 @@
 `TRUELEDGER_JWT_SECRET` (≥ 32 bytes, e.g. `openssl rand -base64 48`), see `.env.example`.
 
 ### Next: Milestone 11, Test hardening + coverage (JaCoCo)
+
+---
+
+## Milestone 11: Test hardening + coverage ✅
+
+### What was done
+- **JaCoCo 0.8.16** in `pom.xml`: one agent for unit tests (surefire → `jacoco.exec`), one for
+  integration tests (failsafe → `jacoco-it.exec`), merged into `jacoco-merged.exec`; HTML/XML/CSV report
+  at `target/site/jacoco/`. Runs on `./mvnw verify`.
+- **Coverage gate** (`check` execution): build fails below **95% lines / 85% branches** (bundle).
+  Verified: raising the line floor to 0.99 fails with "lines covered ratio is 0.98, but expected minimum is 0.99".
+- **Measured** (merged): lines **98.2%** (20 of 1138 missed), branches **88.5%** (37 of 322 missed),
+  instructions 98.1%. Before the gap tests: 95.9% / 82.6%.
+- **Gap tests** (written from the coverage report, each for a real behaviour, not for the number):
+  - `ReversalServiceTest` (4, Mockito): customer refused before touching anything; the
+    `uq_ledger_transactions_reverses` race maps to 409; any other constraint is rethrown unchanged;
+    default description.
+  - `IdempotencyRecordTest` (5): TTL, complete-once, hash match, cleanup job.
+  - `SecurityGuardsTest` (3): no authentication → IllegalStateException; admin bootstrap no-op; weak
+    admin password refused.
+  - `LedgerTransactionTest` (2): 500/255 length limits.
+  - `LedgerServiceIT` +1: posting to a detached account is refused.
+  - `IdempotencyIT` +2: refuses to run inside a caller's transaction; a foreign-key error in the work
+    is rethrown (not replayed) and stores no record.
+  - `ConcurrentRegistrationIT` (×3): 10 concurrent registrations of one email → exactly one 201, nine
+    `EMAIL_ALREADY_REGISTERED`, one row.
+- **Mutation checks** (break the code, see red, restore): reversal app check (DB backstop still catches
+  it), reconciliation sign rule, withdrawal ownership, registration race mapping (`saveAndFlush` →
+  `save`: `ConcurrentRegistrationIT` red 3/3).
+- **Flakiness:** full `clean verify` run twice more in a row: 356/356 green both times.
+
+### Decisions
+- Floors a few points under the measured values: a refactor should not break the build, a feature
+  merged without tests should.
+- Coverage measures what ran, not what was asserted; the mutation checks and the invariant assertions
+  (`LedgerInvariants`) are the real quality signal.
+
+### Known limitations
+- Not covered (deliberately): `TrueLedgerApplication.main`, some defensive branches in
+  `IdempotencyService` (incomplete stored record, SQLException fallback), array-index branches of the
+  JSON-path builder in `GlobalExceptionHandler`.
+- Mutation testing was manual; PIT could automate it (slow with Testcontainers).
+
+### Local Docker note
+Docker Desktop's socket link (`/var/run/docker.sock`) on this machine points to a Docker Desktop socket
+that does not exist; OrbStack is the running engine. Tests were run with
+`DOCKER_HOST=unix://$HOME/.orbstack/run/docker.sock ./mvnw verify`. Permanent options: export that
+variable in `~/.zshrc`, set `docker.host` in `~/.testcontainers.properties`, or repair the symlink
+(`orb` can do it). Not changed for you.
+
+---
+
+## Milestone 12: Docker, Compose, CI ✅
+
+### What was done
+- **`Dockerfile`** (multi-stage): `eclipse-temurin:25-jdk` builds with the Maven wrapper (dependency
+  layer cached separately from source), then `java -Djarmode=tools extract --layers` splits the jar;
+  runtime `eclipse-temurin:25-jre`, 4 layers (dependencies → loader → snapshots → application), non-root
+  user `trueledger` (verified `uid=999`), `-XX:MaxRAMPercentage=75`. Tests are not run in the image build
+  (they need Docker); CI runs them first.
+- **`.dockerignore`**: no `target/`, `.git`, docs, or `.env` in the build context.
+- **`docker-compose.yml`**: `postgres:18` (role init script mounted, named volume, `pg_isready` health
+  check, `127.0.0.1:5433`) and `app` (starts only when the DB is healthy; health check on
+  `/actuator/health`; `127.0.0.1:8080`). Secrets only from `.env`; `${VAR:?}` makes compose refuse to
+  start without them (verified: lists each missing variable). `.env.example` gained `POSTGRES_PASSWORD`.
+- **`.github/workflows/ci.yml`**: on push to main and PRs: JDK 25 Temurin with Maven cache →
+  `./mvnw -B verify` (all tests + coverage gate, Testcontainers on the runner's Docker) → upload JaCoCo
+  report (and test reports on failure) → build the Docker image (not pushed, GHA layer cache). Token
+  permissions `contents: read`; superseded runs cancelled. Action versions checked against GitHub tags
+  (checkout v7, setup-java v6, upload-artifact v7, setup-buildx v4, build-push v7).
+- **Verified locally:** image builds (1 min 38 s cold); stack comes up healthy; Flyway applies V1–V6 as
+  owner; admin bootstrapped; a full curl scenario (register, login, deposit, replayed retry, transfer,
+  overdraw 422, customer reversal 403, admin reversal 201, reconciliation PASSED 6/6, no token 401);
+  `down`/`up` keeps data and does not re-run init ("Schema is up to date"); the app role still has no
+  UPDATE on `ledger_entries`.
+
+### Bugs found while verifying
+- The first app health check used `CMD-SHELL` → `/bin/sh` is dash in the image, which has no `/dev/tcp`:
+  the container stayed "starting" forever although the app was up. Fixed by running `bash -c` explicitly.
+
+### Decisions
+- No curl/wget added to the runtime image (smaller attack surface); the health probe uses bash `/dev/tcp`.
+- Ports bound to 127.0.0.1 so the dev database is not exposed to the local network.
+
+### Known limitations
+- **CI has not run yet**: it runs on the first push to GitHub. Not verifiable from this machine.
+- **Flyway at app startup** means the app container gets the schema-owner password. Production: run
+  migrations as a one-off job/init container, give the app only `trueledger_app`.
+- Image is **615 MB** (as reported by `docker image ls`; most of it is the Ubuntu-based JRE). Could shrink with a
+  `jlink` custom runtime or a distroless/Alpine base; not measured or attempted.
+- No image publishing (registry), no image scanning (e.g. Trivy), no SBOM, base images not pinned by digest.
+- The DB init script runs only on an empty volume: changing role passwords later needs `ALTER ROLE` or
+  `docker compose down -v` (deletes data).
+
+---
+
+## Milestone 13: Docs, diagrams, ADRs ✅
+
+### What was done
+- **`README.md`**: what it guarantees and how, quick start (compose), curl session, test commands,
+  API table, error format (real response body), links, known limitations, stack.
+- **`docs/architecture.md`** (Mermaid): component diagram, ER diagram with DB guards, sequence diagrams
+  (transfer + idempotency in one transaction; concurrent duplicate key; why opposing transfers cannot
+  deadlock), reconciliation checks. Names and facts checked against the code (two errors fixed: a
+  test-class name and the report statuses).
+- **`docs/adr/`**: index + 8 ADRs (paise, double-entry with DB invariants, ordered pessimistic locking,
+  idempotency in the same transaction, reversals, reconciliation snapshot, JWT HS256 + 404, modular monolith).
+- **`docs/postman/TrueLedger.postman_collection.json`**: 28 requests in 6 folders, run top to bottom as a
+  scenario, each with test scripts. Verified by replaying every request against the compose stack:
+  28/28 expected statuses and error codes. (Running it with newman was blocked in this session; the
+  JavaScript test scripts themselves have not been executed.)
+- **`docs/interview-notes.md`**: pitch + Q&A by topic.
+- **springdoc-openapi 3.2.1** (in the approved stack): `/v3/api-docs`, `/swagger-ui.html`, JWT
+  "Authorize" button (`OpenApiConfig`); docs paths public in `SecurityConfig`. `OpenApiIT` (3 tests):
+  spec and UI are public, list the endpoints and the bearer scheme; the API itself still needs a token.
+
+### Gaps found while documenting (not fixed, listed honestly)
+- `audit_logs` table exists but nothing writes to it; no correlation-id filter. Both appear in the
+  CLAUDE.md architecture but were never part of a milestone's acceptance criteria.
+- Mermaid diagrams were reviewed by hand, not rendered by a tool in this session; check them on GitHub.
+
+### Next
+v1 is complete. Candidate v2 work: audit log + correlation ids, refresh tokens / RS256, rate limiting,
+ShedLock, migrations as a separate job, load test (k6/Gatling) before any performance claims.

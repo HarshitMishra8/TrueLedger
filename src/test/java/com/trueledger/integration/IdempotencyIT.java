@@ -42,6 +42,7 @@ class IdempotencyIT extends AbstractIntegrationTest {
     @Autowired JdbcTemplate jdbc;
     @Autowired IdempotencyService idempotency;
     @Autowired MoneyMovementService money;
+    @Autowired org.springframework.transaction.PlatformTransactionManager txManager;
 
     private UUID cash;
     private UUID riya;
@@ -178,6 +179,33 @@ class IdempotencyIT extends AbstractIntegrationTest {
         assertThat(post("/api/v1/deposits", key, deposit("1.00", "किराया ₹")))
                 .hasStatus(HttpStatus.CREATED)
                 .bodyJson().extractingPath("$.description").isEqualTo("किराया ₹");
+    }
+
+    @Test
+    void refusesToRunInsideACallersTransaction() {
+        // Joining an outer transaction would make the replay-after-unique-violation impossible
+        // (PostgreSQL aborts the whole transaction on the first error).
+        org.springframework.transaction.support.TransactionTemplate outer =
+                new org.springframework.transaction.support.TransactionTemplate(txManager);
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> outer.executeWithoutResult(s -> idempotency.execute(
+                new IdempotencyService.Request(customer.userId(), new IdempotencyKey(key), "POST /x", "a".repeat(64)),
+                () -> IdempotentResponse.fresh(201, UUID.randomUUID(), "{}"))))
+                .isInstanceOf(IllegalStateException.class);
+    }
+
+    @Test
+    void aDifferentConstraintViolationInTheWorkIsRethrownNotReplayedAndStoresNothing() {
+        // e.g. a foreign-key error inside the posting: a real failure, not "someone used this key".
+        var foreign = new org.springframework.dao.DataIntegrityViolationException("fk",
+                new org.hibernate.exception.ConstraintViolationException("fk", new java.sql.SQLException("fk", "23503"),
+                        "ledger_entries_account_id_fkey"));
+
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> idempotency.execute(
+                new IdempotencyService.Request(customer.userId(), new IdempotencyKey(key), "POST /x", "a".repeat(64)),
+                () -> { throw foreign; }))
+                .isSameAs(foreign);
+        assertThat(jdbc.queryForObject("SELECT count(*) FROM idempotency_records WHERE idempotency_key = ?",
+                Long.class, key)).isZero();
     }
 
     // ------------------------------------------------------------------ helpers

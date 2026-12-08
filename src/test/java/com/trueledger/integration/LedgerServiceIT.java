@@ -182,6 +182,20 @@ class LedgerServiceIT extends AbstractIntegrationTest {
         assertThat(count("ledger_transactions")).isEqualTo(transactionsBefore);
     }
 
+    @Test
+    void refusesAccountsLoadedOutsideThisTransaction() {
+        // Loaded (and committed) in an EARLIER transaction: a detached copy, possibly stale.
+        Account detached = accountRepository.findById(riya).orElseThrow();
+        Account cashDetached = accountRepository.findById(cash).orElseThrow();
+
+        assertThatThrownBy(() -> tx.execute(status -> ledgerService.post(
+                PostingRequest.of(TransactionType.DEPOSIT, null,
+                        Posting.debit(cash, inr(100)), Posting.credit(riya, inr(100))),
+                List.of(cashDetached, detached))))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("not managed");
+    }
+
     // ------------------------------------------------------------------ defence in depth
 
     @Test

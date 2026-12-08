@@ -4,7 +4,9 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import java.util.Arrays;
+import java.util.List;
 import java.util.Map;
+import java.util.UUID;
 
 import org.flywaydb.core.Flyway;
 import org.flywaydb.core.api.MigrationInfo;
@@ -13,6 +15,8 @@ import org.junit.jupiter.api.Test;
 import org.postgresql.util.PSQLException;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.jdbc.core.JdbcTemplate;
+
+import com.trueledger.support.LedgerInvariants;
 
 /**
  * Proves the application context starts against a fresh PostgreSQL 18:
@@ -33,7 +37,7 @@ class SchemaMigrationIT extends AbstractIntegrationTest {
 
         assertThat(applied)
                 .extracting(m -> m.getVersion().getVersion())
-                .containsExactly("1", "2", "3", "4", "5");
+                .containsExactly("1", "2", "3", "4", "5", "6");
         assertThat(Arrays.stream(applied).map(MigrationInfo::getState))
                 .allMatch(s -> s == MigrationState.SUCCESS);
     }
@@ -46,15 +50,17 @@ class SchemaMigrationIT extends AbstractIntegrationTest {
     @Test
     void systemCashAccountIsSeeded() {
         Map<String, Object> row = jdbc.queryForMap(
-                "SELECT type, currency, owner_user_id, overdraft_allowed, balance "
+                "SELECT id, type, currency, owner_user_id, overdraft_allowed "
                         + "FROM accounts WHERE account_number = 'SYSTEM_CASH'");
 
         assertThat(row)
                 .containsEntry("type", "ASSET")
                 .containsEntry("currency", "INR")
                 .containsEntry("owner_user_id", null)
-                .containsEntry("overdraft_allowed", false)
-                .containsEntry("balance", 0L);
+                .containsEntry("overdraft_allowed", false);
+        // Not "balance = 0": the ITs share one database, and other test classes may already
+        // have deposited through SYSTEM_CASH. What must always hold is balance = sum of entries.
+        LedgerInvariants.assertHold(jdbc, List.of((UUID) row.get("id")));
     }
 
     @Test

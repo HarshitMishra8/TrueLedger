@@ -12,6 +12,12 @@ spring:
     url: ${TRUELEDGER_DB_URL:jdbc:postgresql://localhost:5432/trueledger}
     username: ${TRUELEDGER_DB_APP_USER:trueledger_app}
     password: ${TRUELEDGER_DB_APP_PASSWORD}
+    hikari:
+      # Run on every new pooled connection. A request that waits more than 5 s for a row lock
+      # (SELECT ... FOR UPDATE) fails with SQLSTATE 55P03 instead of hanging and holding a
+      # pool connection. Mapped to 409 CONCURRENCY_CONFLICT (retryable). Normal lock waits
+      # here last milliseconds. See docs/PROGRESS.md (M6).
+      connection-init-sql: "SET lock_timeout = '5s'"
 
   # Flyway connects as the schema owner (trueledger_owner), which may run DDL.
   # Same URL as the datasource; only the credentials differ.
@@ -25,3 +31,25 @@ spring:
       ddl-auto: validate
     # No lazy loading during view rendering: DB access stays inside service transactions.
     open-in-view: false
+
+# TrueLedger's own settings. Defaults shown; only security.jwt-secret is required.
+trueledger:
+  idempotency:
+    # How often expired idempotency records (older than 24 h) are deleted.
+    cleanup-interval: PT1H
+  reconciliation:
+    # Nightly full reconciliation, India time (sec min hour day month weekday). "-" disables it.
+    cron: "0 0 2 * * *"
+    zone: Asia/Kolkata
+    # Stored per check; beyond this a TRUNCATED note is added (keeps a report row small).
+    max-discrepancies-per-check: 100
+  security:
+    # HMAC-SHA256 signing key for access tokens. REQUIRED, at least 32 bytes; startup fails
+    # otherwise. Generate: openssl rand -base64 48. Never commit it.
+    jwt-secret: ${TRUELEDGER_JWT_SECRET:}
+    issuer: trueledger
+    token-ttl: PT15M
+    # First admin, created at startup if both are set and the email does not exist yet.
+    admin:
+      email: ${TRUELEDGER_ADMIN_EMAIL:}
+      password: ${TRUELEDGER_ADMIN_PASSWORD:}

@@ -4,15 +4,15 @@
 |---|---|---|
 | 1 | Design | ✅ Done (see `CLAUDE.md`) |
 | 2 | Project setup, PostgreSQL, Flyway baseline, Testcontainers | ✅ Done |
-| 3 | Account management | ✅ Done (awaiting approval) |
-| 4 | Double-entry ledger engine | ⏳ Next |
-| 5 | Deposits, withdrawals, transfers | ⬜ |
-| 6 | ACID + concurrency control | ⬜ |
-| 7 | Idempotency | ⬜ |
-| 8 | Immutability + reversals | ⬜ |
-| 9 | Reconciliation engine + scheduler | ⬜ |
-| 10 | Authentication & authorization | ⬜ |
-| 11 | Test hardening + coverage | ⬜ |
+| 3 | Account management | ✅ Done |
+| 4 | Double-entry ledger engine | ✅ Done |
+| 5 | Deposits, withdrawals, transfers | ✅ Done |
+| 6 | ACID + concurrency control | ✅ Done |
+| 7 | Idempotency | ✅ Done |
+| 8 | Immutability + reversals | ✅ Done |
+| 9 | Reconciliation engine + scheduler | ✅ Done |
+| 10 | Authentication & authorization | ✅ Done (awaiting approval) |
+| 11 | Test hardening + coverage | ⏳ Next |
 | 12 | Docker, Compose, CI | ⬜ |
 | 13 | Docs, diagrams, ADRs | ⬜ |
 
@@ -125,3 +125,394 @@
 - Mockito prints a "self-attaching agent" warning on JDK 25; configure the agent in M11.
 
 ### Next: Milestone 4, Double-entry ledger engine (Money, LedgerEngine, DB trigger tests)
+
+
+---
+
+## Milestone 4: Double-entry ledger engine ✅
+
+### What was done
+- `common/money/Money`: long minor units + currency; `plus`/`minus`/`negate` with `Math.*Exact`
+  (overflow throws); never mixes currencies; `parsePositive("500.00")` is strict (ASCII digits only,
+  no sign/exponent/spaces, max 2 decimals, > 0, fits a long) and never rounds; `toDecimalString()`.
+  New codes: `INVALID_AMOUNT` (400), `INSUFFICIENT_FUNDS` (422).
+- `Account.debit/credit(Money, Instant)`: the normal-side rule (ASSET/EXPENSE increase on DEBIT,
+  others on CREDIT) and the overdraft guard. `getBalance()` now returns `Money`.
+- `ledger/domain`: `EntryDirection`, `TransactionType`, `Posting`, `AppliedPosting`,
+  `LedgerInvariantViolationException`, `LedgerEngine` (validates ≥2 postings, single currency,
+  each account once, Σdebit = Σcredit, accounts supplied and same currency; only then applies),
+  `@Immutable` entities `LedgerTransaction` and `LedgerEntry`.
+- Insert-only repositories `LedgerTransactionRepository`, `LedgerEntryRepository`.
+- `LedgerService.post(PostingRequest, accounts)`: `Propagation.MANDATORY`; engine → header →
+  entries (with `balance_after`); balances flushed by dirty checking; DB trigger re-checks at COMMIT.
+- Test support: `TestAccounts` (in-memory fixtures), `LedgerInvariants.assertHold(jdbc, accountIds)`
+  (global Σdebit = Σcredit, no negative non-overdraft balance, balance = Σ entries, balance_after chain).
+- Tests: 155 total, all passing.
+  - Unit: `MoneyTest` (48), `AccountBalanceTest` (10), `LedgerEngineTest` (13).
+  - Integration: `LedgerServiceIT` (8): deposit/transfer persistence, balance_after chain,
+    insufficient funds and engine violations leave no trace, MANDATORY propagation enforced,
+    DB rejects an unbalanced transaction when the engine is bypassed (SQLSTATE 23514 at COMMIT),
+    Hibernate never updates an `@Immutable` row.
+  - Mutation check (manual): removing `@Immutable` makes Hibernate send an UPDATE, which the
+    DB grant then rejects with "permission denied". Both layers work independently.
+
+### Decisions
+- **An account may appear only once per transaction** (unambiguous balance_after; no A→A at the
+  lowest level). Fees with two lines on one account are out of scope for v1.
+- **Engine violations are 500s, not 4xx**: clients never build postings, so a violation is our bug.
+- **`LedgerService` does not lock**: the caller loads (M6: locks) accounts in the same transaction.
+- **Plain UUID columns instead of `@ManyToOne`** on ledger entities (no lazy proxies needed).
+- **Test fixtures use reflection** for ASSET/overdraft accounts instead of adding production methods
+  nobody calls.
+
+### Known limitations
+- **No locking yet (M6)**: two concurrent postings on the same account can lose an update
+  (both read ₹1,000, both write). The DB CHECK still prevents a negative balance, but a lost
+  update could make cached balance ≠ Σ entries. Must be fixed before any money API is exposed.
+- If `InsufficientFundsException` is thrown for the second posting, the first account's balance
+  was already changed in memory. Safe only because the transaction rolls back; callers must never
+  catch it and continue in the same transaction.
+- Every currency is assumed to have 2 decimals.
+- No upper limit per transaction yet (only "fits in a long"); M5 should add a business maximum.
+- The DB balance trigger runs per entry row at COMMIT (unchanged from M2).
+
+### Next: Milestone 5, Deposits, withdrawals, transfers (API + services on top of LedgerService)
+
+
+---
+
+## Milestone 5: Deposits, withdrawals, transfers ✅
+
+### What was done
+- Endpoints (201 + `Location: /api/v1/transactions/{id}`, body = `TransactionResponse`):
+  `POST /api/v1/deposits`, `POST /api/v1/withdrawals`, `POST /api/v1/transfers`.
+- Read endpoints: `GET /api/v1/transactions/{id}`; `GET /api/v1/accounts/{id}/transactions?limit=&before=`
+  (statement, newest first, keyset pagination on `(account_id, id)`, limit 1..100, default 20,
+  `nextCursor` as a string, fetch limit+1 instead of COUNT).
+- `transfer/domain/MoneyMovementRules` (pure): amount parse + ₹10,00,000.00 limit, same-account
+  check, ACTIVE + LIABILITY-only check. `MoneyMovementRejectedException` (422 codes).
+- `transfer/service/MoneyMovementService`: one `@Transactional` method per operation; every
+  account load goes through `loadAccounts` (one query), the single place M6 adds row locks.
+- `ledger/service/TransactionQueryService`, `StatementLine` JPQL projection, `StatementPage`.
+- `common/config/JacksonConfig`: JSON numbers/booleans are never coerced into String fields
+  (`"amount": 500.5` is 400 `MALFORMED_REQUEST` naming the field).
+- `GlobalExceptionHandler`: names the bad JSON field (from Jackson's structured path, never its
+  message); handles `HandlerMethodValidationException` (bad `limit`/`before`) as 400 `VALIDATION_FAILED`.
+- New codes: `TRANSACTION_NOT_FOUND` (404), `AMOUNT_LIMIT_EXCEEDED`, `ACCOUNT_NOT_ACTIVE`,
+  `ACCOUNT_NOT_ELIGIBLE`, `SAME_ACCOUNT_TRANSFER` (422).
+- Tests: 185 total, all passing. New: `MoneyMovementRulesTest` (8), `MoneyMovementControllerTest`
+  (11), `MoneyMovementIT` (11, invariants asserted). Mutation check (manual): adding `@Validated`
+  to `TransactionController` turns `limit=500` into a 500, confirming why it is absent.
+- Manual smoke test with the packaged jar and curl: all endpoints behave as designed.
+
+### Decisions
+- **Amounts must be JSON strings**; coercion disabled globally (stricter for every String field).
+- **Per-transaction limit ₹10,00,000.00** (422 above it; 400 for malformed amounts).
+- **Only ACTIVE LIABILITY accounts** move money; SYSTEM_CASH is never a target (422 `ACCOUNT_NOT_ELIGIBLE`).
+- **No balances in transaction responses** (a transfer must not reveal the receiver's balance);
+  `balanceAfter` only appears in the account's own statement.
+- **404 for an unknown account id in a POST body** (`ACCOUNT_NOT_FOUND`), consistent with GET.
+- **No `@Validated` on controllers**: Spring MVC's built-in method validation gives a proper 400.
+
+### Known limitations
+- ✅ *Resolved in M6.* ~~**Lost updates under concurrency (measured, not theoretical).**~~ Smoke test: 10 rounds of two
+  simultaneous ₹800 withdrawals from ₹1,000. **All 20 requests succeeded**; every account shows a
+  cached balance of ₹200.00 while its entries sum to **−₹600.00**. Global Σdebit = Σcredit still held,
+  and the DB overdraft CHECK did not fire because it only sees the (wrong) cached balance.
+  Fix in M6 (row locks), detected from M9 (reconciliation: balance = Σ entries). Do not deploy before M6.
+- No `Idempotency-Key` (M7): a client retry after a timeout posts twice.
+- No authentication/ownership (M10): anyone can move money from any account and read any statement.
+- Account ids in error messages are echoed back (they came from the request; not secret, but M10
+  should return 404 for accounts the caller does not own instead of revealing they exist).
+- Statement cursor is a raw entry id (works, but reveals ordering; could be made opaque later).
+- `description` is free text stored as-is (max 500); no content filtering.
+
+### Next: Milestone 6, ACID + concurrency control (row locks via `SELECT ... ORDER BY id FOR UPDATE`,
+### the ₹1,000/2×₹800 and 50+ opposing-transfer concurrency tests)
+
+
+---
+
+## Milestone 6: ACID + concurrency control ✅
+
+### What was done
+- **Red first:** `concurrency/ConcurrentMoneyMovementIT` was written before the fix and failed 13/13:
+  both ₹800 withdrawals from ₹1,000 succeeded (10/10 repeats); 50 × ₹100 from ₹1,000 all succeeded;
+  60 opposing transfers hit `deadlock detected` (from Hibernate's flush order); 50 concurrent deposits
+  lost 45 of 50 updates on SYSTEM_CASH.
+- **Fix:** `AccountRepository.lockAllByIdIn` (`@Lock(PESSIMISTIC_WRITE)`, `WHERE id IN (...) ORDER BY id`);
+  Hibernate emits `... order by a1_0.id for no key update` (verified from the SQL log).
+  `transfer/lock/AccountLocker` (MANDATORY propagation, 404 for missing ids) is the only way
+  `MoneyMovementService` loads accounts.
+- **Stale-read trap removed:** SYSTEM_CASH is looked up by id only (`findIdByAccountNumber`); loading
+  the entity unlocked first would make the later locked query return Hibernate's cached, stale copy.
+  The unlocked multi-load (`findAllByIdIn`) and entity lookup by number were deleted.
+- **Guard:** `LedgerService.post` refuses any account whose JPA lock mode is not `PESSIMISTIC_WRITE`.
+- **Lock timeout:** `spring.datasource.hikari.connection-init-sql: SET lock_timeout = '5s'`.
+  `PessimisticLockingFailureException` (lock timeout 55P03, deadlock 40P01) → 409 `CONCURRENCY_CONFLICT`,
+  logged as WARN, nothing leaked.
+- Tests: 201 total, all passing. New: `ConcurrentMoneyMovementIT` (13 incl. 10 repeats of the
+  2×₹800 race), `LockTimeoutIT` (1), `LedgerServiceIT` +1 (unlocked accounts refused),
+  `MoneyMovementControllerTest` +1 (409 mapping). Concurrency suite re-run 5 extra times: 5/5 green.
+- Manual: the M5 curl race (10 rounds, 2 × ₹800 from ₹1,000) now gives `201 422` every round,
+  balance ₹200.00, and 0 accounts where cached balance ≠ Σ entries (was 10 before).
+
+### Decisions
+- **Pessimistic locking at READ COMMITTED** (no `@Version`/optimistic retries): contention on one
+  account is the normal case for money movement, and waiting is cheaper than failing and retrying.
+- **One ordered lock query** for all involved accounts, ordered by PostgreSQL, not Java.
+- **`FOR NO KEY UPDATE`** (Hibernate's choice for PESSIMISTIC_WRITE on PostgreSQL) is sufficient: it
+  blocks other writers/lockers but not the `FOR KEY SHARE` locks taken by FK checks, and we never
+  change an account's key.
+- **409 (retryable), not 500, for lock conflicts.** No automatic server-side retry: a retry is the
+  client's decision and becomes safe with the Idempotency-Key in M7.
+- **5 s lock_timeout** applied per connection (all statements, not only money movement).
+
+### Known limitations
+- **SYSTEM_CASH is a hot row:** every deposit/withdrawal serializes on it. Measured only at test
+  scale (50 concurrent deposits pass); throughput under real load not measured. Production options:
+  several sharded cash accounts, or batched/asynchronous posting to the cash account.
+- **Single-database guarantee only.** Locks live in PostgreSQL, so multiple app instances are fine,
+  but this does not extend to external systems (e.g. a real payment network).
+- `lock_timeout` also applies to any other statement waiting for a lock (e.g. future admin jobs);
+  revisit if a long-running job needs longer waits (`SET LOCAL lock_timeout` per transaction).
+- The guard checks the lock mode, not freshness: an account loaded unlocked and later locked in the
+  same transaction would pass the guard with a stale balance. Prevented by construction (no unlocked
+  load path for money movement exists) and covered by the SYSTEM_CASH concurrency test, not by the guard.
+- Still open: no Idempotency-Key (M7), no authentication (M10).
+
+### Next: Milestone 7, Idempotency (Idempotency-Key header, same-transaction record, replay, 422 on reuse,
+### 20 concurrent same-key requests → exactly one posting)
+
+---
+
+## Milestone 7: Idempotency ✅
+
+### What was done
+- **`Idempotency-Key` header required** on `POST /deposits`, `/withdrawals`, `/transfers`.
+  Missing/malformed (1–255 chars of `[A-Za-z0-9._:-]`) → 400 `IDEMPOTENCY_KEY_INVALID`.
+- **`RequestHasher`:** SHA-256 over endpoint + request fields sorted by name, each value
+  length-prefixed (`S<len>:<value>`, null = `N`) so `"ab"+"c"` and `"a"+"bc"` cannot collide.
+- **`IdempotencyService.execute(request, work)`**, one DB transaction:
+  INSERT record (flushed immediately, so the unique index is hit *before* any money moves)
+  → lock accounts → post → store status + response JSON → COMMIT.
+  - Duplicate key → unique violation on `uq_idempotency_user_key` → **new read-only transaction**
+    loads the stored record → replay (same status, body, Location, `Idempotent-Replayed: true`).
+  - Same key, different body or endpoint → 422 `IDEMPOTENCY_KEY_REUSED`.
+  - Refuses to run inside an existing transaction (the replay needs a fresh one).
+- **Concurrent duplicates:** the 2nd..Nth INSERT blocks on the unique index until the first
+  transaction commits, then fails and replays: exactly one posting.
+- `ledger_transactions.idempotency_key` and `initiated_by` are now filled.
+- **Anonymous API user** (`V6__seed_anonymous_api_user.sql`) until M10 auth: `user_id` is NOT NULL,
+  and with a NULL user the UNIQUE constraint would never fire (NULLs are distinct).
+- **TTL 24 h** + `IdempotencyCleanupJob` (`@Scheduled`, `trueledger.idempotency.cleanup-interval`,
+  default PT1H) deleting expired records.
+- Tests: 242 total (156 unit + 86 integration), all passing. New: `RequestHasherTest` (19),
+  `IdempotencyIT` (8: replay, stored key/user/TTL, 422 body reuse, 422 endpoint reuse,
+  failed request leaves no record, per-user scope, expiry + cleanup, UTF-8 replay),
+  `ConcurrentIdempotencyIT` (2 × 5 repeats: **20 concurrent same-key requests → 1 posting,
+  1 fresh + 19 replays, one transaction id**; same key + different bodies concurrently → 201 + 422).
+- `SchemaMigrationIT.systemCashAccountIsSeeded` no longer assumes balance 0 (test classes share one
+  DB); asserts balance = Σ entries instead.
+
+### Decisions
+- **Failed requests store nothing** (whole transaction rolls back), so a retry with the same key is a
+  fresh attempt. Simpler and never "remembers" transient errors (lock timeout, 409). Trade-off vs
+  Stripe, which stores the failure and replays it: a client could get 422 INSUFFICIENT_FUNDS, deposit,
+  retry the same key and succeed; Stripe would replay the 422.
+- **Record in the same transaction as the posting:** no window where money moved but no record exists
+  (or vice versa). No "in-progress" state visible to others, because uncommitted rows are invisible.
+- **Hash over parsed field values as sent** (e.g. `"500.00"` vs `"500.0"` are different requests).
+  Deliberately strict: different text is treated as a different request.
+- **Response body stored as JSONB:** a replay is JSON-equal to the original, not byte-identical
+  (JSONB normalises spacing and key order).
+- **Replay returns the original response**, even if the account has changed since.
+
+### Known limitations
+- Keys are remembered for 24 h only; after cleanup the same key starts a new operation (documented contract).
+- A concurrent duplicate waits as long as the first request holds its transaction (bounded by
+  `lock_timeout` 5 s), instead of getting an immediate "in progress" 409.
+- Cleanup job is not cluster-safe (multi-instance would need ShedLock; out of scope).
+- All unauthenticated requests share the anonymous user, so keys are global until M10.
+- Not tested by mutation in this milestone: that the concurrent test fails when idempotency is removed
+  (it would see 20 postings; reasoning only).
+
+### Next: Milestone 8, Immutability + reversals (`POST /transactions/{id}/reversals`, `UNIQUE(reverses_transaction_id)`)
+
+---
+
+## Milestone 8: Immutability + reversals ✅
+
+### What was done
+- **`POST /api/v1/transactions/{id}/reversals`** (Idempotency-Key required, optional body
+  `{"description": "..."}`): posts a new REVERSAL transaction whose entries mirror the original
+  (same accounts and amounts, opposite directions), linked by `reverses_transaction_id`.
+  201 + Location of the reversal. The original rows are never changed.
+- **`ReversalRules`** (pure Java): `mirror`, `requireReversibleType` (a REVERSAL cannot be reversed),
+  `requireNotClosed` (CLOSED blocked, FROZEN allowed).
+- **`ReversalService`** order: load original → lock all its accounts (same ordered lock query as
+  transfers) → check "already reversed?" **after** the locks → post via LedgerService (funds check).
+  A unique violation on `uq_ledger_transactions_reverses` (DB backstop) is also mapped to 409.
+- New error codes: `TRANSACTION_ALREADY_REVERSED` (409, not retryable), `TRANSACTION_NOT_REVERSIBLE` (422).
+- **Immutability, app layer:** `LedgerAppendOnlyTest` fails the build if a ledger repository gains
+  delete/update/@Modifying methods or extends CrudRepository, or an entity loses `@Immutable` or gains
+  setters. (DB layer, triggers + grants, was already covered by `LedgerDbInvariantsIT` since M2/M4.)
+- No migration needed: V1 already had the REVERSAL type, link CHECK, no-self-reversal CHECK and
+  UNIQUE(reverses_transaction_id).
+- Tests: 280 total (175 unit + 105 integration), all passing. New: `ReversalRulesTest` (11),
+  `LedgerAppendOnlyTest` (4), `MoneyMovementControllerTest` +4, `ReversalIT` (9),
+  `ConcurrentReversalIT` (2 × 5 repeats: 10 concurrent reversals → exactly 1; reversal racing a
+  withdrawal of the same ₹500 → exactly one wins, never negative).
+- **Mutation checks (run, then reverted):**
+  A) app "already reversed" check removed → still green (the DB UNIQUE backstop + 409 mapping holds);
+  B) check AND mapping removed → red: 500 instead of 409, 5/5 concurrent runs fail. Even then no
+  double refund was possible; only the error response was wrong.
+
+### Decisions
+- **Reverse, never edit/delete:** corrections are new rows, so history, `balance_after` chains and
+  issued statements stay true.
+- **Full reversal only** (no partial amounts) in v1.
+- **No reversal of a reversal:** to redo the original, post a new transaction (readable audit trail).
+- **Check after locking:** the second of two concurrent reversals waits on the row locks and then, at
+  READ COMMITTED, sees the first one's committed REVERSAL.
+- **A reversal may not overdraw:** reversing a ₹500 deposit that was already spent → 422
+  INSUFFICIENT_FUNDS, nothing changes, still reversible later. (Banks may instead allow a negative
+  balance for chargebacks; out of scope.)
+- **CLOSED blocked, FROZEN allowed** (pulling back a fraudulent deposit from a frozen account).
+- **No per-transaction amount limit** on reversals (the original already passed it).
+- Retry with the same Idempotency-Key replays the first reversal (201); a new key on an
+  already-reversed transaction is 409.
+
+### Known limitations
+- **ADMIN-only is not enforced yet** (no authentication until M10): anyone can reverse.
+- The original's GET response does not show which transaction reversed it (only the reversal points
+  back via `reversesTransactionId`); could add `reversedByTransactionId` later.
+- No way to freeze/close an account via the API yet; CLOSED/FROZEN were tested by setting status in SQL.
+
+### Next: Milestone 9, Reconciliation engine + scheduler (one class per check, reports in
+### `reconciliation_reports`, on-demand admin endpoint + `@Scheduled` run)
+
+---
+
+## Milestone 9: Reconciliation engine + scheduler ✅
+
+### What was done
+- **6 checks** (`reconciliation/checks/`, one class each, one SQL statement each, via JdbcTemplate):
+  | Check | Finds |
+  |---|---|
+  | `TRANSACTION_BALANCED` | transaction with Σdebits ≠ Σcredits |
+  | `TRANSACTION_MIN_ENTRIES` | transaction with < 2 entries (LEFT JOIN: also 0 entries) |
+  | `ACCOUNT_BALANCE_MATCHES_ENTRIES` | cached `accounts.balance` ≠ signed Σ entries (no entries ⇒ must be 0) |
+  | `GLOBAL_DEBITS_EQUAL_CREDITS` | whole-ledger Σdebits ≠ Σcredits |
+  | `IDEMPOTENCY_KEY_SINGLE_TRANSACTION` | same (user, key) on 2 transactions < 24 h apart (LAG window; reuse after expiry is legal) |
+  | `BALANCE_AFTER_CHAIN` | first entry per account whose `balance_after` ≠ running Σ (DISTINCT ON) |
+- Entry sign rule in SQL is generated from `AccountType.isDebitNormal()` (one source of truth with LedgerEngine).
+- **`ReconciliationService.run`**: three transactions: INSERT report RUNNING (commit) → all checks in
+  ONE read-only REPEATABLE READ transaction (single snapshot) → UPDATE report PASSED/FAILED/ERROR.
+  Refuses to run inside a caller's transaction. Max 100 discrepancies per check + `TRUNCATED` note.
+  A crashing check → ERROR (logged with stack trace; report holds only check name + exception type).
+- **API** (ADMIN-only from M10): `POST /api/v1/reconciliation/runs` (201 + Location, synchronous),
+  `GET /api/v1/reconciliation/reports?limit=20` (newest first, 1..100), `GET /api/v1/reconciliation/reports/{id}`
+  (404 `RECONCILIATION_REPORT_NOT_FOUND`).
+- **Scheduler**: `0 0 2 * * *` Asia/Kolkata (`trueledger.reconciliation.cron`, `-` disables).
+- **Metric**: `trueledger.reconciliation.runs{status}` counter + ERROR log on FAILED/ERROR (alerting hook).
+- Tests: 308 total (187 unit + 121 integration), all passing. New: `ReconciliationReportTest` (8),
+  `ReconciliationControllerTest` (4), `ReconciliationIT` (16) on its **own database** `trueledger_recon`
+  in the same container: one test per check with planted corruption (superuser,
+  `session_replication_role = replica`, rolled back), clean ledger → PASSED, tampered balance → FAILED +
+  metric, crashing check → ERROR without SQL leak, truncation, scheduler attribution, REPEATABLE READ +
+  read-only verified from inside the run.
+- **Mutation check:** wrong sign rule (all accounts credit-normal) → 10/16 ReconciliationIT tests red; reverted.
+- Test-infra fix: `AbstractIntegrationTest.registerDatabase(...)`. Found by a guard assertion: a subclass
+  `@DynamicPropertySource` cannot override the superclass's (Spring runs the superclass's last), so
+  ReconciliationIT does not extend the base class.
+
+### Decisions
+- **SQL, not JPA, for checks**: set-based questions over the whole ledger; no entity loading.
+- **REPEATABLE READ snapshot for the whole run**: checks agree with each other even while money moves;
+  MVCC readers do not block writers.
+- **Never auto-fix**: a discrepancy is a bug or tampering; correction is a human decision (reversal/adjustment).
+- **ERROR beats FAILED**: an incomplete run is never reported as verified; findings so far are kept.
+- **Report 201 even when FAILED**: the run resource was created; the ledger verdict is in the body.
+- **No DB UNIQUE on ledger_transactions(initiated_by, idempotency_key)**: keys may be reused after expiry;
+  the time-windowed check verifies instead.
+- Dedicated test database, because `LedgerDbInvariantsIT` deliberately leaves raw-SQL rows that
+  reconciliation (correctly) flags in the shared test DB.
+
+### Known limitations
+- **Full scan every run**: O(all entries). Fine at portfolio scale, not measured at volume. Production:
+  incremental runs (watermark on entry id), daily balance snapshots, partitioned tables.
+- **Synchronous POST**: a large ledger would hold the HTTP request; production would return 202 + poll.
+- **Stuck RUNNING**: if the app dies mid-run the report stays RUNNING forever (could be marked ERROR on startup).
+- **Multi-instance**: every instance runs the nightly job (harmless, read-only, wasteful); ShedLock out of scope.
+- A long REPEATABLE READ snapshot delays VACUUM cleanup of old row versions while it runs.
+- Not checked: reversal amounts actually mirror their original; idempotency_records ↔ transaction consistency.
+- ADMIN-only not enforced until M10.
+
+### Next: Milestone 10, Authentication & authorization (JWT via Spring Security OAuth2 Resource Server,
+### CUSTOMER/ADMIN roles, ownership checks; replaces the anonymous API user)
+
+---
+
+## Milestone 10: Authentication & authorization ✅
+
+### What was done
+- **Dependencies:** `spring-boot-starter-security`, `spring-boot-starter-oauth2-resource-server`,
+  `spring-boot-starter-security-test` (Spring Security 7.1.3, Nimbus JOSE 10.9.1).
+- **Endpoints (public):** `POST /api/v1/auth/register` (201, CUSTOMER) and `POST /api/v1/auth/login`
+  (`{accessToken, tokenType:"Bearer", expiresIn:900}`).
+- **Tokens:** HS256 JWT `{iss:"trueledger", sub:<user id>, roles:[ROLE], iat, exp}`, 15 min, signed with
+  `TRUELEDGER_JWT_SECRET` (≥ 32 bytes or startup fails). Decoder pinned to HS256 and validates
+  exp/nbf (60 s skew), issuer, UUID subject, exactly one of CUSTOMER/ADMIN.
+- **Passwords:** BCrypt via `DelegatingPasswordEncoder` (`{bcrypt}` prefix). 12–72 chars and ≤ 72 bytes
+  UTF-8 (BCrypt limit; Spring Security 7 throws above it, verified). Unknown hash formats never match
+  (the default would throw on V6's `'!'` → 500, verified).
+- **Login:** same 401 `INVALID_CREDENTIALS` for unknown email and wrong password; unknown emails still
+  run one BCrypt check against a dummy hash (timing).
+- **Authorization:**
+  - URL rules (`SecurityConfig`): reversals, `/api/v1/reconciliation/**`, `/actuator/**` (except health) → ADMIN.
+  - Ownership (`Actor.canAccess`, `AccountAccess`): customers use only their own accounts; transfer
+    *destination* may be any account; transactions visible if they touch an own account.
+    Someone else's account/transaction → **404** (same body as missing).
+  - Services receive an explicit `Actor`; `RequestMeta` requires one (`RequestMeta.system()` for
+    in-process calls). ReversalService also checks privilege itself (defense in depth).
+- 401/403 written by the filter chain as the same ProblemDetail (`UNAUTHORIZED`, `FORBIDDEN`) with a
+  `WWW-Authenticate: Bearer ...` challenge.
+- **Admin bootstrap:** `TRUELEDGER_ADMIN_EMAIL/PASSWORD` → ADMIN created at startup if missing; an
+  existing customer is never promoted.
+- `AnonymousCurrentUser` removed; `JwtCurrentUser` reads the token. Accounts now get `owner_user_id`.
+- RFC 9728 metadata (`/.well-known/oauth-protected-resource`, new in Spring Security 7) customized:
+  its default claimed mTLS-bound tokens, which is false here (found by probing it).
+- Tests: 336 total (199 unit + 137 integration), all passing. New: `ActorTest` (4), `JwtSettingsTest` (8),
+  `AuthIT` (11: register/login/token claims, duplicates, validation incl. 80-byte emoji password,
+  identical bad-login responses, locked user 401 not 500, nine forged tokens incl. `alg:none`, wrong key,
+  expired, edited payload, role SYSTEM → all 401, customer → 403 on admin endpoints, admin bootstrap),
+  `AuthorizationIT` (5: two customers + admin). All HTTP integration tests now send real signed tokens
+  through the real filter chain (`TestUsers.mvcAs`); slice tests import the real `SecurityConfig`.
+- **Mutation check:** removed the withdrawal ownership check → AuthorizationIT red (another customer's
+  withdrawal got 201); reverted.
+
+### Decisions
+- **404, not 403, for other people's resources** (no account enumeration); 403 only for role rules.
+- **Stateless, CSRF off**: bearer tokens are not auto-attached by browsers. Must be revisited if tokens
+  ever move to cookies.
+- **Trust the role in the token** (no DB read per request): a role change applies within 15 min.
+- **Admin from env vars, not a migration** (no credentials in git).
+- **Customers may deposit** into their own accounts (simulated cash-in; a real bank would not allow
+  self-service cash deposits).
+- **Email whitespace is rejected (400), not trimmed**: Bean Validation runs before normalization.
+
+### Known limitations
+- **No refresh tokens, no revocation/logout:** a stolen token works until it expires (15 min). Options:
+  short TTL + refresh tokens, or a deny-list (needs shared state).
+- **Symmetric key (HS256):** every service that verifies tokens could also mint them. Fine for one
+  service; with several, use RS256/ES256 (private key signs, public key verifies) and key rotation (`kid`).
+- **No brute-force protection** (rate limiting / lockout) on login. Registration reveals whether an
+  email is registered (409).
+- Accounts opened before M10 have no owner: only ADMIN can reach them (dev data only).
+- No password reset, email verification, or user management endpoints.
+
+### Running locally now requires
+`TRUELEDGER_JWT_SECRET` (≥ 32 bytes, e.g. `openssl rand -base64 48`), see `.env.example`.
+
+### Next: Milestone 11, Test hardening + coverage (JaCoCo)

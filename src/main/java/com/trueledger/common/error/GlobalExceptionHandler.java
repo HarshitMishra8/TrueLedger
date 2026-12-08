@@ -3,10 +3,12 @@ package com.trueledger.common.error;
 import java.util.Comparator;
 import java.util.List;
 import java.util.Objects;
+import java.util.Optional;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.TypeMismatchException;
+import org.springframework.dao.PessimisticLockingFailureException;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpStatusCode;
 import org.springframework.http.ProblemDetail;
@@ -16,8 +18,12 @@ import org.springframework.web.bind.MethodArgumentNotValidException;
 import org.springframework.web.bind.annotation.ExceptionHandler;
 import org.springframework.web.bind.annotation.RestControllerAdvice;
 import org.springframework.web.context.request.WebRequest;
+import org.springframework.web.method.annotation.HandlerMethodValidationException;
 import org.springframework.web.method.annotation.MethodArgumentTypeMismatchException;
 import org.springframework.web.servlet.mvc.method.annotation.ResponseEntityExceptionHandler;
+
+import tools.jackson.core.JacksonException;
+import tools.jackson.databind.exc.MismatchedInputException;
 
 /**
  * Turns every exception into an RFC 9457 {@link ProblemDetail} response with a stable
@@ -57,6 +63,18 @@ public class GlobalExceptionHandler extends ResponseEntityExceptionHandler {
         return problem(ex.errorCode(), ex.getMessage());
     }
 
+    /**
+     * Could not get a row lock in time (lock_timeout, SQLSTATE 55P03) or was chosen as a
+     * deadlock victim (40P01). The transaction rolled back, so nothing changed: 409, retry.
+     * With ordered locking deadlocks should not happen; if this is logged often, investigate.
+     */
+    @ExceptionHandler(PessimisticLockingFailureException.class)
+    ResponseEntity<ProblemDetail> handleLockFailure(PessimisticLockingFailureException ex) {
+        log.warn("Lock conflict, request rejected for retry: {}", ex.getMostSpecificCause().getMessage());
+        return problem(ErrorCode.CONCURRENCY_CONFLICT,
+                "The request conflicted with a concurrent operation and was not applied; please retry");
+    }
+
     /** Last resort: a bug or infrastructure failure. Log everything, reveal nothing. */
     @ExceptionHandler(Exception.class)
     ResponseEntity<ProblemDetail> handleUnexpected(Exception ex) {
@@ -79,13 +97,50 @@ public class GlobalExceptionHandler extends ResponseEntityExceptionHandler {
         return ResponseEntity.status(body.getStatus()).headers(headers).body(body);
     }
 
-    /** Missing body, invalid JSON, or a value of the wrong JSON type. */
+    /** Constraint annotations on {@code @RequestParam}/{@code @PathVariable}, e.g. {@code @Max(100) int limit}. */
+    @Override
+    protected ResponseEntity<Object> handleHandlerMethodValidationException(
+            HandlerMethodValidationException ex, HttpHeaders headers, HttpStatusCode status, WebRequest request) {
+        List<FieldViolation> violations = ex.getParameterValidationResults().stream()
+                .flatMap(result -> result.getResolvableErrors().stream().map(error -> new FieldViolation(
+                        Objects.requireNonNullElse(result.getMethodParameter().getParameterName(), "parameter"),
+                        Objects.requireNonNullElse(error.getDefaultMessage(), "is invalid"))))
+                .sorted(Comparator.comparing(FieldViolation::field).thenComparing(FieldViolation::message))
+                .toList();
+        ProblemDetail body = problemDetail(ErrorCode.VALIDATION_FAILED, "Request has invalid parameters");
+        body.setProperty(ERRORS, violations);
+        return ResponseEntity.status(body.getStatus()).headers(headers).body(body);
+    }
+
+    /** Missing body, invalid JSON, or a value of the wrong JSON type (e.g. a number for "amount"). */
     @Override
     protected ResponseEntity<Object> handleHttpMessageNotReadable(
             HttpMessageNotReadableException ex, HttpHeaders headers, HttpStatusCode status, WebRequest request) {
-        // ex.getMessage() can contain parser internals; never send it to the client.
-        ProblemDetail body = problemDetail(ErrorCode.MALFORMED_REQUEST, "Request body is missing or is not valid JSON");
+        // ex.getMessage() can contain parser internals and the raw input; never send it.
+        // We only name the field, taken from Jackson's structured path (not from a message).
+        String detail = jsonFieldPath(ex)
+                .map(path -> "Field '" + path + "' is missing a valid value or has the wrong JSON type")
+                .orElse("Request body is missing or is not valid JSON");
+        ProblemDetail body = problemDetail(ErrorCode.MALFORMED_REQUEST, detail);
         return ResponseEntity.status(body.getStatus()).headers(headers).body(body);
+    }
+
+    /** "amount" or "items[2].amount", if the failure is a type mismatch on a known field. */
+    private static Optional<String> jsonFieldPath(Throwable ex) {
+        for (Throwable t = ex; t != null; t = t.getCause()) {
+            if (t instanceof MismatchedInputException mie && !mie.getPath().isEmpty()) {
+                StringBuilder path = new StringBuilder();
+                for (JacksonException.Reference ref : mie.getPath()) {
+                    if (ref.getPropertyName() != null) {
+                        path.append(path.isEmpty() ? "" : ".").append(ref.getPropertyName());
+                    } else if (ref.getIndex() >= 0) {
+                        path.append('[').append(ref.getIndex()).append(']');
+                    }
+                }
+                return path.isEmpty() ? Optional.empty() : Optional.of(path.toString());
+            }
+        }
+        return Optional.empty();
     }
 
     /** A path/query parameter could not be converted, e.g. {@code /accounts/not-a-uuid}. */

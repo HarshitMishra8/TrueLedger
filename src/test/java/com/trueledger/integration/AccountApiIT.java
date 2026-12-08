@@ -1,5 +1,9 @@
 package com.trueledger.integration;
 
+import org.springframework.web.context.WebApplicationContext;
+import com.trueledger.common.user.Actor;
+import com.trueledger.security.service.TokenService;
+import com.trueledger.support.TestUsers;
 import static org.assertj.core.api.Assertions.assertThat;
 
 import java.util.ArrayList;
@@ -36,7 +40,19 @@ import com.trueledger.account.service.AccountService;
 class AccountApiIT extends AbstractIntegrationTest {
 
     @Autowired
+    WebApplicationContext context;
+
+    @Autowired
+    TokenService tokens;
+
     MockMvcTester mvc;
+    Actor customer;
+
+    @org.junit.jupiter.api.BeforeEach
+    void loggedInCustomer() {
+        customer = TestUsers.customer(jdbc);
+        mvc = TestUsers.mvcAs(context, TestUsers.bearer(tokens, customer));
+    }
 
     @Autowired
     JdbcTemplate jdbc;
@@ -63,7 +79,7 @@ class AccountApiIT extends AbstractIntegrationTest {
                         + "FROM accounts WHERE id = ?::uuid", id);
         assertThat(row)
                 .containsEntry("account_number", accountNumber)
-                .containsEntry("owner_user_id", null)
+                .containsEntry("owner_user_id", customer.userId()) // the caller owns it
                 .containsEntry("type", "LIABILITY")
                 .containsEntry("currency", "INR")
                 .containsEntry("status", "ACTIVE")
@@ -101,11 +117,14 @@ class AccountApiIT extends AbstractIntegrationTest {
     }
 
     @Test
-    void systemCashIsReadableAndKeepsItsName() {
+    void systemCashIsHiddenFromCustomersButReadableByAdmins() {
         UUID systemCashId = jdbc.queryForObject(
                 "SELECT id FROM accounts WHERE account_number = 'SYSTEM_CASH'", UUID.class);
 
         assertThat(mvc.get().uri("/api/v1/accounts/{id}", systemCashId))
+                .hasStatus(HttpStatus.NOT_FOUND); // not "forbidden": no hint that it exists
+        MockMvcTester admin = TestUsers.mvcAs(context, TestUsers.bearer(tokens, TestUsers.admin(jdbc)));
+        assertThat(admin.get().uri("/api/v1/accounts/{id}", systemCashId))
                 .hasStatusOk()
                 .bodyJson().extractingPath("$.type").isEqualTo("ASSET");
     }
@@ -120,7 +139,7 @@ class AccountApiIT extends AbstractIntegrationTest {
             for (int i = 0; i < threads; i++) {
                 futures.add(pool.submit(() -> {
                     startGate.await(); // all threads hit the service at the same moment
-                    return accountService.openCustomerAccount("INR");
+                    return accountService.openCustomerAccount(customer.userId(), "INR");
                 }));
             }
             startGate.countDown();

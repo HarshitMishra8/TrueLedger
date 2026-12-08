@@ -1,6 +1,5 @@
 package com.trueledger.account.api;
 
-import java.math.BigDecimal;
 import java.util.UUID;
 
 import com.trueledger.account.domain.Account;
@@ -15,14 +14,6 @@ import com.trueledger.account.domain.Account;
 public record BalanceResponse(UUID accountId, String currency, String balance) {
 
     static BalanceResponse from(Account account) {
-        return new BalanceResponse(account.getId(), account.getCurrency(), formatPaise(account.getBalance()));
-    }
-
-    /**
-     * 125050 paise -> "1250.50". BigDecimal.valueOf(unscaled, scale) is exact (no floating
-     * point). Will be replaced by the Money value object in M4.
-     */
-    static String formatPaise(long paise) {
-        return BigDecimal.valueOf(paise, 2).toPlainString();
+        return new BalanceResponse(account.getId(), account.getCurrency(), account.getBalance().toDecimalString());
     }
 }

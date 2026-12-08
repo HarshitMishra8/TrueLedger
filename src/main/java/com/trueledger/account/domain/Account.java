@@ -17,6 +17,8 @@ import jakarta.persistence.GeneratedValue;
 import jakarta.persistence.Id;
 import jakarta.persistence.Table;
 
+import com.trueledger.common.money.Money;
+
 /**
  * An account in the ledger (customer or system).
  *
@@ -40,8 +42,11 @@ public class Account {
     @UuidGenerator(style = UuidGenerator.Style.VERSION_7) // time-ordered, same as the DB default
     private UUID id;
 
-    /** NULL for system accounts. Also NULL for customer accounts until M10 adds authentication. */
-    @Column(name = "owner_user_id")
+    /**
+     * NULL for system accounts (SYSTEM_CASH). Customer accounts opened before M10 (dev data)
+     * also have NULL: only ADMIN can reach those. Never changes after opening.
+     */
+    @Column(name = "owner_user_id", updatable = false)
     private UUID ownerUserId;
 
     /**
@@ -80,7 +85,8 @@ public class Account {
     protected Account() {
     }
 
-    private Account(AccountNumber accountNumber, AccountType type, String currency, Instant now) {
+    private Account(UUID ownerUserId, AccountNumber accountNumber, AccountType type, String currency, Instant now) {
+        this.ownerUserId = ownerUserId;
         this.accountNumber = accountNumber.value();
         this.type = type;
         this.currency = currency;
@@ -96,19 +102,72 @@ public class Account {
 
     /**
      * Opens a new customer account: LIABILITY (the bank owes the customer), ACTIVE,
-     * zero balance, overdraft not allowed.
+     * zero balance, overdraft not allowed, owned by {@code ownerUserId} (never changes).
      *
      * @throws UnsupportedCurrencyException if the currency is not INR
      */
-    public static Account openCustomerAccount(AccountNumber accountNumber, String currency, Instant now) {
+    public static Account openCustomerAccount(UUID ownerUserId, AccountNumber accountNumber, String currency,
+            Instant now) {
+        Objects.requireNonNull(ownerUserId, "ownerUserId"); // customer accounts always have an owner
         Objects.requireNonNull(accountNumber, "accountNumber");
         Objects.requireNonNull(currency, "currency");
         Objects.requireNonNull(now, "now");
         if (!SUPPORTED_CURRENCY.equals(currency)) {
             throw new UnsupportedCurrencyException(currency);
         }
-        return new Account(accountNumber, AccountType.LIABILITY, currency, now);
+        return new Account(ownerUserId, accountNumber, AccountType.LIABILITY, currency, now);
     }
+
+    // ------------------------------------------------------------------ balance changes
+    //
+    // The ONLY way a balance changes. Called by the ledger engine, never by API code, and
+    // always in the same DB transaction that inserts the matching ledger entry.
+
+    /**
+     * Applies a DEBIT entry. Increases debit-normal accounts (ASSET, EXPENSE) and decreases
+     * credit-normal ones (LIABILITY, EQUITY, REVENUE).
+     *
+     * @return the balance after the entry (stored as the entry's {@code balance_after})
+     * @throws InsufficientFundsException if a non-overdraft account would go below zero
+     */
+    public Money debit(Money amount, Instant now) {
+        return applyEntry(amount, type.isDebitNormal(), now);
+    }
+
+    /**
+     * Applies a CREDIT entry. Increases credit-normal accounts (e.g. a customer's LIABILITY
+     * account on deposit) and decreases debit-normal ones (e.g. SYSTEM_CASH on withdrawal).
+     *
+     * @return the balance after the entry
+     * @throws InsufficientFundsException if a non-overdraft account would go below zero
+     */
+    public Money credit(Money amount, Instant now) {
+        return applyEntry(amount, !type.isDebitNormal(), now);
+    }
+
+    private Money applyEntry(Money amount, boolean increases, Instant now) {
+        Objects.requireNonNull(amount, "amount");
+        Objects.requireNonNull(now, "now");
+        if (!amount.isPositive()) {
+            // Direction carries the sign; a negative "debit" would secretly be a credit.
+            throw new IllegalArgumentException("Entry amount must be positive: " + amount);
+        }
+        if (!currency.equals(amount.currency())) {
+            throw new IllegalArgumentException("Currency mismatch: account " + currency + ", entry " + amount.currency());
+        }
+        Money current = getBalance();
+        Money next = increases ? current.plus(amount) : current.minus(amount); // exact; throws on overflow
+        // Same rule as the DB CHECK ck_accounts_no_overdraft, checked here first so the
+        // client gets a clear 422 instead of a constraint violation at flush time.
+        if (!overdraftAllowed && next.isNegative()) {
+            throw new InsufficientFundsException(id);
+        }
+        this.balance = next.minorUnits();
+        this.updatedAt = now.truncatedTo(ChronoUnit.MICROS);
+        return next;
+    }
+
+    // ------------------------------------------------------------------ getters
 
     public UUID getId() {
         return id;
@@ -138,9 +197,9 @@ public class Account {
         return overdraftAllowed;
     }
 
-    /** Cached balance in paise, in the account's normal-side terms. */
-    public long getBalance() {
-        return balance;
+    /** Cached balance in the account's normal-side terms (positive = the usual state). */
+    public Money getBalance() {
+        return Money.of(balance, currency);
     }
 
     public Instant getCreatedAt() {

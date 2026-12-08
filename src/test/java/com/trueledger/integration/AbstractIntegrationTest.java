@@ -52,7 +52,17 @@ public abstract class AbstractIntegrationTest {
 
     @DynamicPropertySource
     static void databaseProperties(DynamicPropertyRegistry registry) {
-        registry.add("spring.datasource.url", POSTGRES::getJdbcUrl);
+        registerDatabase(registry, POSTGRES.getJdbcUrl());
+    }
+
+    /**
+     * Points the app (as trueledger_app) and Flyway (as trueledger_owner) at a database in the
+     * shared container. Also used by tests that need their own database (ReconciliationIT); those
+     * must NOT extend this class: Spring runs a superclass's @DynamicPropertySource after the
+     * subclass's, so the superclass URL would silently win (verified).
+     */
+    static void registerDatabase(DynamicPropertyRegistry registry, String jdbcUrl) {
+        registry.add("spring.datasource.url", () -> jdbcUrl);
         registry.add("spring.datasource.username", () -> APP_USER);
         registry.add("spring.datasource.password", () -> APP_PASSWORD);
         registry.add("spring.flyway.user", () -> OWNER_USER);

@@ -9,9 +9,15 @@ import java.util.UUID;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.webmvc.test.autoconfigure.WebMvcTest;
+import org.springframework.context.annotation.Import;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
 import org.springframework.test.context.bean.override.mockito.MockitoBean;
+import org.springframework.security.test.context.support.WithMockUser;
+import com.trueledger.common.user.Actor;
+import com.trueledger.common.user.CurrentUser;
+import com.trueledger.security.config.ProblemAuthHandlers;
+import com.trueledger.security.config.SecurityConfig;
 import org.springframework.test.util.ReflectionTestUtils;
 import org.springframework.test.web.servlet.assertj.MockMvcTester;
 import org.springframework.test.web.servlet.assertj.MvcTestResult;
@@ -22,13 +28,20 @@ import com.trueledger.account.domain.AccountNotFoundException;
 import com.trueledger.account.domain.AccountNumber;
 import com.trueledger.account.domain.UnsupportedCurrencyException;
 import com.trueledger.account.service.AccountService;
+import com.trueledger.common.config.JacksonConfig;
 
 /**
  * Web-layer slice test: real controller, JSON (de)serialization, Bean Validation and
  * GlobalExceptionHandler; the service is a Mockito mock. No database.
  */
 @WebMvcTest(AccountController.class)
+// Slice tests do not scan @Configuration classes: import the REAL security rules, so URL
+// authorization is tested too. Identity comes from @WithMockUser; CurrentUser is a mock.
+@Import({JacksonConfig.class, SecurityConfig.class, ProblemAuthHandlers.class})
+@WithMockUser(roles = "CUSTOMER")
 class AccountControllerTest {
+
+    private static final UUID USER = UUID.fromString("0193a5b2-7c00-7000-8000-0000000000ff");
 
     private static final UUID ID = UUID.fromString("0193a5b2-7c00-7000-8000-000000000001");
     private static final Instant NOW = Instant.parse("2026-12-07T10:15:30.123456Z");
@@ -39,11 +52,19 @@ class AccountControllerTest {
     @MockitoBean
     AccountService accountService;
 
+    @MockitoBean
+    CurrentUser currentUser;
+
+    @org.junit.jupiter.api.BeforeEach
+    void caller() {
+        given(currentUser.get()).willReturn(Actor.customer(USER));
+    }
+
     // ------------------------------------------------------------------ happy paths
 
     @Test
     void openAccountReturns201WithLocationAndBody() {
-        given(accountService.openCustomerAccount("INR")).willReturn(account(0));
+        given(accountService.openCustomerAccount(USER, "INR")).willReturn(account(0));
 
         MvcTestResult result = postJson("{\"currency\":\"INR\"}");
 
@@ -63,7 +84,7 @@ class AccountControllerTest {
 
     @Test
     void getAccountReturnsTheAccount() {
-        given(accountService.getAccount(ID)).willReturn(account(0));
+        given(accountService.getAccount(ID, Actor.customer(USER))).willReturn(account(0));
 
         assertThat(mvc.get().uri("/api/v1/accounts/{id}", ID))
                 .hasStatusOk()
@@ -72,7 +93,7 @@ class AccountControllerTest {
 
     @Test
     void balanceIsAStringWithTwoDecimals() {
-        given(accountService.getAccount(ID)).willReturn(account(125_050));
+        given(accountService.getAccount(ID, Actor.customer(USER))).willReturn(account(125_050));
 
         assertThat(mvc.get().uri("/api/v1/accounts/{id}/balance", ID))
                 .hasStatusOk()
@@ -82,7 +103,7 @@ class AccountControllerTest {
 
     @Test
     void smallAndZeroBalancesKeepTwoDecimals() {
-        given(accountService.getAccount(ID)).willReturn(account(5), account(0));
+        given(accountService.getAccount(ID, Actor.customer(USER))).willReturn(account(5), account(0));
 
         assertThat(mvc.get().uri("/api/v1/accounts/{id}/balance", ID))
                 .bodyJson().extractingPath("$.balance").isEqualTo("0.05");
@@ -125,10 +146,14 @@ class AccountControllerTest {
     }
 
     @Test
-    void numberInsteadOfStringIsStill400() {
-        // Jackson coerces the scalar 123 to the string "123", which then fails @Pattern.
-        // Documented: M5 must decide whether amounts sent as JSON numbers are rejected outright.
-        assertProblem(postJson("{\"currency\": 123}"), HttpStatus.BAD_REQUEST, "VALIDATION_FAILED");
+    void numberOrBooleanInsteadOfStringIsRejectedNotCoerced() {
+        // JacksonConfig: no silent 123 -> "123" coercion (M5 decision, protects amounts).
+        for (String value : new String[] {"123", "12.5", "true"}) {
+            MvcTestResult result = postJson("{\"currency\": " + value + "}");
+            assertProblem(result, HttpStatus.BAD_REQUEST, "MALFORMED_REQUEST");
+            assertThat(result).bodyJson().extractingPath("$.detail")
+                    .isEqualTo("Field 'currency' is missing a valid value or has the wrong JSON type");
+        }
     }
 
     @Test
@@ -148,7 +173,7 @@ class AccountControllerTest {
 
     @Test
     void unknownAccountIs404AccountNotFound() {
-        given(accountService.getAccount(ID)).willThrow(new AccountNotFoundException(ID));
+        given(accountService.getAccount(ID, Actor.customer(USER))).willThrow(new AccountNotFoundException(ID));
 
         MvcTestResult result = mvc.get().uri("/api/v1/accounts/{id}", ID).exchange();
 
@@ -159,7 +184,7 @@ class AccountControllerTest {
 
     @Test
     void unsupportedCurrencyIs422() {
-        given(accountService.openCustomerAccount("USD")).willThrow(new UnsupportedCurrencyException("USD"));
+        given(accountService.openCustomerAccount(USER, "USD")).willThrow(new UnsupportedCurrencyException("USD"));
 
         assertProblem(postJson("{\"currency\":\"USD\"}"), HttpStatus.UNPROCESSABLE_CONTENT, "UNSUPPORTED_CURRENCY");
     }
@@ -189,7 +214,7 @@ class AccountControllerTest {
 
     @Test
     void unexpectedErrorIs500WithoutInternals() {
-        given(accountService.getAccount(ID))
+        given(accountService.getAccount(ID, Actor.customer(USER)))
                 .willThrow(new IllegalStateException("ERROR: relation \"accounts\" SELECT * FROM secret_table"));
 
         MvcTestResult result = mvc.get().uri("/api/v1/accounts/{id}", ID).exchange();
@@ -215,7 +240,7 @@ class AccountControllerTest {
 
     /** An account as the service would return it after persisting (id set by Hibernate). */
     private static Account account(long balancePaise) {
-        Account account = Account.openCustomerAccount(AccountNumber.fromSequence(1), "INR", NOW);
+        Account account = Account.openCustomerAccount(USER, AccountNumber.fromSequence(1), "INR", NOW);
         ReflectionTestUtils.setField(account, "id", ID);
         ReflectionTestUtils.setField(account, "balance", balancePaise);
         return account;

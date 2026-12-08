@@ -7,7 +7,9 @@ import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
 import com.trueledger.account.domain.Account;
+import com.trueledger.account.domain.AccountAccess;
 import com.trueledger.account.domain.AccountNotFoundException;
+import com.trueledger.common.user.Actor;
 import com.trueledger.account.domain.AccountNumber;
 import com.trueledger.account.repository.AccountRepository;
 
@@ -38,9 +40,9 @@ public class AccountService {
      * @throws com.trueledger.account.domain.UnsupportedCurrencyException if currency is not INR
      */
     @Transactional
-    public Account openCustomerAccount(String currency) {
+    public Account openCustomerAccount(UUID ownerUserId, String currency) {
         AccountNumber number = AccountNumber.fromSequence(accounts.nextAccountNumberSequence());
-        Account account = Account.openCustomerAccount(number, currency, clock.instant());
+        Account account = Account.openCustomerAccount(ownerUserId, number, currency, clock.instant());
         return accounts.save(account);
     }
 
@@ -48,11 +50,12 @@ public class AccountService {
      * Loads an account (used for both the account view and its balance).
      *
      * <p>Plain read, no lock: the balance returned is the last committed value (READ COMMITTED).
-     * From M10 this will also check that the caller owns the account or is an ADMIN.
+     * Someone else's account is reported as not found (see {@link AccountAccess}).
      */
     @Transactional(readOnly = true)
-    public Account getAccount(UUID accountId) {
-        return accounts.findById(accountId)
+    public Account getAccount(UUID accountId, Actor actor) {
+        Account account = accounts.findById(accountId)
                 .orElseThrow(() -> new AccountNotFoundException(accountId));
+        return AccountAccess.requireAccessible(account, actor);
     }
 }

@@ -1,0 +1,11 @@
+# Keep the build context small and secret-free: only what the Dockerfile COPYs is needed.
+target/
+.git/
+.github/
+.vscode/
+.idea/
+docs/
+*.md
+.env
+*.env
+docker-compose.yml

@@ -1,0 +1,57 @@
+# Local stack: PostgreSQL 18 + TrueLedger.
+#   cp .env.example .env   # then set real values (see comments in that file)
+#   docker compose up --build
+# API on http://localhost:8080, PostgreSQL on localhost:5433 (5433 so a local PostgreSQL on 5432 is not in the way).
+# Ports are bound to 127.0.0.1 only: nothing is exposed to the local network.
+#
+# ${VAR:?message} makes compose refuse to start if a secret is missing, instead of using a blank one.
+
+services:
+  postgres:
+    image: postgres:18
+    environment:
+      POSTGRES_DB: trueledger
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
+      # Read by docker/postgres/init/01-roles.sh (runs once, on an empty data directory).
+      TRUELEDGER_OWNER_PASSWORD: ${TRUELEDGER_OWNER_PASSWORD:?set TRUELEDGER_OWNER_PASSWORD in .env}
+      TRUELEDGER_APP_PASSWORD: ${TRUELEDGER_APP_PASSWORD:?set TRUELEDGER_APP_PASSWORD in .env}
+    volumes:
+      - ./docker/postgres/init:/docker-entrypoint-initdb.d:ro
+      # PostgreSQL 18 images keep data under /var/lib/postgresql/18/docker: mount the parent.
+      - pgdata:/var/lib/postgresql
+    ports:
+      - "127.0.0.1:5433:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d trueledger"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  app:
+    build: .
+    image: trueledger:local
+    depends_on:
+      postgres:
+        condition: service_healthy # do not start Flyway against a database that is still initialising
+    environment:
+      TRUELEDGER_DB_URL: jdbc:postgresql://postgres:5432/trueledger
+      TRUELEDGER_DB_APP_PASSWORD: ${TRUELEDGER_APP_PASSWORD}
+      # Flyway runs at startup as the schema owner (see docs/PROGRESS.md M12 limitations).
+      TRUELEDGER_DB_OWNER_PASSWORD: ${TRUELEDGER_OWNER_PASSWORD}
+      TRUELEDGER_JWT_SECRET: ${TRUELEDGER_JWT_SECRET:?set TRUELEDGER_JWT_SECRET in .env (openssl rand -base64 48)}
+      TRUELEDGER_ADMIN_EMAIL: ${TRUELEDGER_ADMIN_EMAIL:-}
+      TRUELEDGER_ADMIN_PASSWORD: ${TRUELEDGER_ADMIN_PASSWORD:-}
+    ports:
+      - "127.0.0.1:8080:8080"
+    healthcheck:
+      # The JRE image has no curl/wget; bash's /dev/tcp is enough to ask the health endpoint.
+      # Must be bash explicitly: CMD-SHELL uses /bin/sh (dash), which has no /dev/tcp (verified).
+      test: ["CMD", "bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/8080 && printf 'GET /actuator/health HTTP/1.0\\r\\n\\r\\n' >&3 && grep -q '\"status\":\"UP\"' <&3"]
+      interval: 10s
+      timeout: 5s
+      start_period: 60s
+      retries: 6
+
+volumes:
+  pgdata:

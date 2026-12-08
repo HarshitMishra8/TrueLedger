@@ -59,6 +59,10 @@ public class SecurityConfig {
                         .requestMatchers(HttpMethod.POST, "/api/v1/auth/register", "/api/v1/auth/login").permitAll()
                         .requestMatchers(HttpMethod.GET, "/actuator/health", "/actuator/health/**").permitAll()
                         .requestMatchers("/error").permitAll()
+                        // API documentation (springdoc). Public: it describes the API, it holds no data.
+                        // Disable in production with springdoc.api-docs.enabled=false if the API is private.
+                        .requestMatchers(HttpMethod.GET, "/v3/api-docs", "/v3/api-docs/**",
+                                "/swagger-ui.html", "/swagger-ui/**").permitAll()
                         .requestMatchers(HttpMethod.POST, "/api/v1/transactions/*/reversals").hasRole("ADMIN")
                         .requestMatchers("/api/v1/reconciliation/**").hasRole("ADMIN")
                         .requestMatchers("/actuator/**").hasRole("ADMIN")
